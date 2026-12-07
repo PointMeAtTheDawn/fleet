@@ -36,11 +36,16 @@ func entraDeviceNonce(secret, hostUUID string) string {
 	return hostUUID + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
+// entraDeviceTokenPlatform reports whether fleetd on the platform reports an Entra device token.
+func entraDeviceTokenPlatform(platform string) bool {
+	return platform == "darwin" || platform == "windows"
+}
+
 // entraDeviceTokenRequest returns the Entra device token request to send to the host in its
 // orbit config, or nil if the host doesn't need to report one.
 func (svc *Service) entraDeviceTokenRequest(ctx context.Context, host *fleet.Host) (*fleet.OrbitEntraDeviceTokenRequest, error) {
 	clientID := svc.config.MicrosoftCompliancePartner.ClientID
-	if host.Platform != "darwin" || clientID == "" || !hostUUIDRe.MatchString(host.UUID) {
+	if !entraDeviceTokenPlatform(host.Platform) || clientID == "" || !hostUUIDRe.MatchString(host.UUID) {
 		return nil, nil
 	}
 	if !svc.hostRequiresConditionalAccessMicrosoftIngestion(ctx, host) {
@@ -74,7 +79,7 @@ func (svc *Service) SetHostEntraDeviceToken(ctx context.Context, idToken string)
 		return newOsqueryError("internal error: missing host from request context")
 	}
 	clientID := svc.config.MicrosoftCompliancePartner.ClientID
-	if host.Platform != "darwin" || clientID == "" || !svc.hostRequiresConditionalAccessMicrosoftIngestion(ctx, host) {
+	if !entraDeviceTokenPlatform(host.Platform) || clientID == "" || !svc.hostRequiresConditionalAccessMicrosoftIngestion(ctx, host) {
 		return badRequest("conditional access is not enabled for this host")
 	}
 	integration, err := svc.ds.ConditionalAccessMicrosoftGet(ctx)
@@ -93,7 +98,13 @@ func (svc *Service) SetHostEntraDeviceToken(ctx context.Context, idToken string)
 		return badRequest("invalid Entra device token: nonce mismatch")
 	}
 
-	changed, err := svc.ds.CreateHostConditionalAccessStatus(ctx, host.ID, claims.DeviceID, claims.PreferredUsername, true)
+	// Fleet has never sent Entra a user for Windows hosts; sending the token's would reset the
+	// host's status whenever a different user signs in.
+	userPrincipalName := claims.PreferredUsername
+	if host.Platform == "windows" {
+		userPrincipalName = ""
+	}
+	changed, err := svc.ds.CreateHostConditionalAccessStatus(ctx, host.ID, claims.DeviceID, userPrincipalName, true)
 	if err != nil {
 		return ctxerr.Wrap(ctx, err, "create host conditional access status")
 	}
